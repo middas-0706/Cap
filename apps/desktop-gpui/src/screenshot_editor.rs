@@ -5905,6 +5905,82 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires a wgpu adapter")]
+    async fn still_preview_and_export_keep_opaque_and_translucent_edges() {
+        let mut source = synthetic_source(640, 360);
+        for (index, pixel) in Arc::make_mut(&mut source.rgba)
+            .chunks_exact_mut(4)
+            .enumerate()
+        {
+            let (x, y) = (index % 640, index / 640);
+            if x == 0 || x == 639 || y == 0 || y == 359 {
+                let alpha = ((x * 37 + y * 41) % 256) as u8;
+                let color = match (alpha, (x + y) % 2) {
+                    (0, _) => [0; 4],
+                    (_, 0) => [255, 0, 0, alpha],
+                    _ => [255, 255, 0, alpha],
+                };
+                pixel.copy_from_slice(&color);
+            }
+        }
+        let expected = source.rgba.clone();
+        let config = crate::screenshot_output::capture_config();
+        source.config = config.clone();
+        let (_config_tx, config_rx) = tokio::sync::watch::channel(ConfigUpdate {
+            revision: 0,
+            config: config.clone(),
+        });
+        let (export_tx, export_rx) = tokio::sync::mpsc::channel(1);
+        let (frame_tx, frame_rx) = flume::bounded(1);
+        let (setup_tx, setup_rx) = flume::bounded(1);
+        let renderer = tokio::spawn(run_still_renderer(
+            source, config_rx, export_rx, frame_tx, setup_tx,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            setup_rx.recv_async().await.unwrap().unwrap();
+            let (frame, _) = frame_rx.recv_async().await.unwrap();
+            assert_eq!((frame.width, frame.height), (640, 360));
+            let preview = cap_gpui_kernels::frame::unpad_rows(
+                &frame.data,
+                frame.width as usize * 4,
+                frame.padded_bytes_per_row as usize,
+                frame.height as usize,
+            )
+            .unwrap();
+            let (reply, receive) = tokio::sync::oneshot::channel();
+            export_tx
+                .send(ExportRequest::Render {
+                    config: config.clone(),
+                    reply,
+                })
+                .await
+                .expect("renderer stopped before export");
+            let raw = receive.await.unwrap().unwrap();
+            let saved = crate::screenshot_export::composite(&raw, &config);
+            assert_eq!((saved.width, saved.height), (640, 360));
+            for (stage, data) in [("preview", &preview[..]), ("export", &saved.rgba[..])] {
+                assert_eq!(data.len(), expected.len());
+                if let Some((i, (actual, original))) = data
+                    .chunks_exact(4)
+                    .zip(expected.chunks_exact(4))
+                    .enumerate()
+                    .find(|(_, (a, b))| a != b)
+                {
+                    panic!(
+                        "{stage} pixel ({}, {}) was {actual:?}, expected {original:?}",
+                        i % 640,
+                        i / 640
+                    );
+                }
+            }
+            drop(export_tx);
+            renderer.await.unwrap();
+        })
+        .await
+        .expect("screenshot renderer timed out");
+    }
+
     struct DragResult {
         renders: usize,
         cpu_ms: f64,
