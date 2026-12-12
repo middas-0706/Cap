@@ -233,30 +233,14 @@ impl Mp4ExportSettings {
             .audio_cancellation
             .as_ref()
             .map(|control| control.user.clone());
-        let destination_exists = |path: &std::path::Path| {
-            std::fs::symlink_metadata(path).map_or_else(
-                |error| error.kind() != std::io::ErrorKind::NotFound,
-                |_| true,
-            )
-        };
-        let destination_was_free = !destination_exists(&base.output_path);
+        base.stage_mp4_output()?;
         match turbo::export(self, &mut base, options, on_progress.clone()).await {
-            Ok(path) => Ok(path),
+            Ok(path) => base.finish_mp4_output(path),
             Err(turbo::TurboError::Cancelled) => Err("Export cancelled".to_string()),
-            Err(turbo::TurboError::Publish(error)) => Err(error),
             Err(turbo::TurboError::Failed(error)) if options.strict => Err(error),
             Err(turbo::TurboError::Failed(error)) => {
                 warn!(%error, "Turbo export failed, exporting with the standard pipeline");
                 base.reopen_streaming(user_cancellation).await?;
-                // Turbo staged its output, but a standard export that is not
-                // staged writes in place and would truncate a file created
-                // at the destination meanwhile.
-                if destination_was_free
-                    && base.streaming_output.is_none()
-                    && destination_exists(&base.output_path)
-                {
-                    return Err(error);
-                }
                 let output_size = ProjectUniforms::get_output_size(
                     &base.render_constants.options,
                     &base.project_config,
@@ -313,14 +297,9 @@ impl Mp4ExportSettings {
 
     async fn export_inner(
         self,
-        mut base: ExporterBase,
+        base: ExporterBase,
         on_progress: impl FnMut(u32) -> bool + Send + 'static,
     ) -> Result<PathBuf, String> {
-        // `MP4File` writes to an `.mp4` path whatever extension it is given, so
-        // the path returned to the caller has to carry it too.
-        if base.reserved_encoder_path.is_none() {
-            base.output_path.set_extension("mp4");
-        }
         info!("Exporting mp4 with settings: {:?}", &self);
         info!("Expected to render {} frames", base.total_frames(self.fps));
 
@@ -403,6 +382,7 @@ impl Mp4ExportSettings {
         mut on_progress: impl FnMut(u32) -> bool + Send,
         mut mode: ExportNv12Mode,
     ) -> Result<PathBuf, String> {
+        base.stage_mp4_output()?;
         let streaming_cancellation = base
             .audio_cancellation
             .as_ref()
@@ -448,7 +428,7 @@ impl Mp4ExportSettings {
                         .await?;
                     mode.software_encoder = true;
                 }
-                result => return result,
+                result => return base.finish_mp4_output(result?),
             }
         }
     }
@@ -473,7 +453,7 @@ impl Mp4ExportSettings {
         let audio_control = base.audio_cancellation.take();
         let audio_cancellation = audio_control.as_ref().map(|control| control.stop.clone());
         let user_cancellation = audio_control.as_ref().map(|control| control.user.clone());
-        let temporary_output = base.streaming_output.take().map(Arc::new);
+        let temporary_output = base.staged_output.clone();
         let unused_audio = streaming_audio
             .as_mut()
             .and_then(|audio| audio.take_unused_sources(&base.project_config));
@@ -892,12 +872,6 @@ impl Mp4ExportSettings {
                 .is_some_and(|control| control.user.load(Ordering::Relaxed))
             {
                 return Err("Export cancelled".to_string());
-            }
-            if let Some(temporary_output) = temporary_output {
-                Arc::try_unwrap(temporary_output)
-                    .map_err(|_| "Export output is still in use".to_string())?
-                    .persist_noclobber(&output_path)
-                    .map_err(|error| error.to_string())?;
             }
         } else {
             let (encoder, render) = tokio::join!(encoder_thread, render_video_task);
@@ -1332,8 +1306,35 @@ fn join_audio_thread(
         .map_err(|_| Mp4PipelineError::Failure("Export audio thread panicked".to_string()))?
 }
 
+impl ExporterBase {
+    fn stage_mp4_output(&mut self) -> Result<(), String> {
+        if self.reserved_encoder_path.is_none() {
+            self.output_path.set_extension("mp4");
+            if self.staged_output.is_none() {
+                self.staged_output = Some(TemporaryExportOutput::stage(&self.output_path)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_mp4_output(&mut self, output: PathBuf) -> Result<PathBuf, String> {
+        if self
+            .user_cancellation
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+        {
+            return Err("Export cancelled".into());
+        }
+        if let Some(staged) = self.staged_output.take() {
+            staged.publish(&output)?;
+        }
+        Ok(output)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct TemporaryExportOutput {
+    replace_existing: bool,
     path: tempfile::TempPath,
     #[cfg(unix)]
     file: std::fs::File,
@@ -1348,6 +1349,29 @@ impl AsRef<std::path::Path> for TemporaryExportOutput {
 }
 
 impl TemporaryExportOutput {
+    pub(crate) fn stage(output: &std::path::Path) -> Result<Arc<Self>, String> {
+        let replace_existing = match std::fs::symlink_metadata(output) {
+            Ok(meta) if meta.is_file() && !meta.permissions().readonly() => true,
+            Ok(_) => return Err("Export destination is not a writable regular file".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut staged = temporary_export_output(output)?;
+        staged.replace_existing = replace_existing;
+        Ok(Arc::new(staged))
+    }
+
+    pub(crate) fn publish(self: Arc<Self>, output: &std::path::Path) -> Result<(), String> {
+        let staged =
+            Arc::try_unwrap(self).map_err(|_| "Export output is still in use".to_string())?;
+        if staged.replace_existing {
+            staged.persist_replace(output)
+        } else {
+            staged.persist_noclobber(output)
+        }
+        .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn to_path_buf(&self) -> PathBuf {
         self.path.to_path_buf()
     }
@@ -1490,6 +1514,7 @@ pub(crate) fn temporary_export_output(
     #[cfg(not(unix))]
     drop(file);
     Ok(TemporaryExportOutput {
+        replace_existing: false,
         path,
         #[cfg(unix)]
         file,
