@@ -72,6 +72,8 @@ jobs:
         run: cargo test --locked --profile ci-verify -p cap-rendering --lib -- dx12_compiler_fallback_tests::bundled_dxc_compiles_concurrent_pipelines_on_one_device --exact --ignored --test-threads=1
       - name: Reject damaged frames during preview and export
         run: cargo test --locked --profile ci-verify -p cap-rendering --lib -- decoder::managed_worker_tests::exact_preview_rechecks_native_holds_and_rejects_a_damaged_final_gop --exact --test-threads=1
+      - name: Check export replacement and NTFS metadata
+        run: cargo test --locked --profile ci-verify -p cap-export --lib -- mp4::tests::staged_export_ --test-threads=1
       - name: Test CLI and MCP
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test --locked --profile ci-verify -p cap -p cap-cli-install --no-fail-fast

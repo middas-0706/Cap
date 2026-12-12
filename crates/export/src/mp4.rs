@@ -1990,6 +1990,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn staged_export_keeps_the_previous_file_until_publish() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("previous.mp4");
+        std::fs::write(&output, b"previous").unwrap();
+        let stage = TemporaryExportOutput::stage(&output).unwrap();
+        std::fs::write(stage.as_ref(), b"partial").unwrap();
+        drop(stage);
+        assert_eq!(std::fs::read(&output).unwrap(), b"previous");
+        let stage = TemporaryExportOutput::stage(&output).unwrap();
+        std::fs::write(stage.as_ref(), b"completed").unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"previous");
+        stage.publish(&output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"completed");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn staged_export_rejects_a_changed_destination() {
+        for replaced in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let output = directory.path().join("previous.mp4");
+            std::fs::write(&output, b"previous").unwrap();
+            let stage = TemporaryExportOutput::stage(&output).unwrap();
+            std::fs::write(stage.as_ref(), b"completed").unwrap();
+            if replaced {
+                std::fs::rename(&output, directory.path().join("moved.mp4")).unwrap();
+                std::fs::write(&output, b"replaced").unwrap();
+            } else {
+                std::fs::write(&output, b"updated").unwrap();
+            }
+            let before = std::fs::read(&output).unwrap();
+            assert!(stage.publish(&output).is_err());
+            assert_eq!(std::fs::read(&output).unwrap(), before);
+            assert_eq!(
+                std::fs::read_dir(directory.path()).unwrap().count(),
+                1 + usize::from(replaced)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staged_export_preserves_windows_named_streams() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("previous.mp4");
+        let stream = directory.path().join("previous.mp4:metadata");
+        std::fs::write(&output, b"previous").unwrap();
+        std::fs::write(&stream, b"preserve").unwrap();
+        let stage = TemporaryExportOutput::stage(&output).unwrap();
+        std::fs::write(stage.as_ref(), b"completed").unwrap();
+        stage.publish(&output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"completed");
+        assert_eq!(std::fs::read(&stream).unwrap(), b"preserve");
+    }
+
+    #[test]
     fn hardware_encoder_errors_restart_on_software() {
         let queue = cap_enc_ffmpeg::h264::QueueFrameError::Encode(ffmpeg::Error::External);
         let flush = format!("Video encoding failed: {}", ffmpeg::Error::External);
