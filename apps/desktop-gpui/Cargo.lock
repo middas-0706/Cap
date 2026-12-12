@@ -1808,6 +1808,7 @@ dependencies = [
  "libc",
  "mp4",
  "rgb",
+ "same-file",
  "serde",
  "serde_json",
  "specta",
@@ -1815,6 +1816,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "windows-sys 0.59.0",
  "workspace-hack",
 ]
 

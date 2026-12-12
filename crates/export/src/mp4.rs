@@ -1333,8 +1333,52 @@ impl ExporterBase {
 }
 
 #[derive(Debug)]
+struct PreviousExport {
+    file: same_file::Handle,
+    modified: std::time::SystemTime,
+    bytes: u64,
+}
+
+impl PreviousExport {
+    fn open(path: &std::path::Path) -> std::io::Result<Option<Self>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() && !meta.permissions().readonly() => {}
+            Ok(_) => {
+                return Err(std::io::Error::other(
+                    "Export destination is not a writable regular file",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let file = std::fs::OpenOptions::new().write(true).open(path)?;
+        let metadata = file.metadata()?;
+        Ok(Some(Self {
+            file: same_file::Handle::from_file(file)?,
+            modified: metadata.modified()?,
+            bytes: metadata.len(),
+        }))
+    }
+
+    fn verify(&self, output: &std::path::Path) -> std::io::Result<()> {
+        let metadata = std::fs::symlink_metadata(output)?;
+        if !metadata.is_file()
+            || metadata.permissions().readonly()
+            || metadata.len() != self.bytes
+            || metadata.modified()? != self.modified
+            || same_file::Handle::from_path(output)? != self.file
+        {
+            return Err(std::io::Error::other(
+                "Export destination changed while encoding",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct TemporaryExportOutput {
-    replace_existing: bool,
+    previous: Option<PreviousExport>,
     path: tempfile::TempPath,
     #[cfg(unix)]
     file: std::fs::File,
@@ -1350,26 +1394,23 @@ impl AsRef<std::path::Path> for TemporaryExportOutput {
 
 impl TemporaryExportOutput {
     pub(crate) fn stage(output: &std::path::Path) -> Result<Arc<Self>, String> {
-        let replace_existing = match std::fs::symlink_metadata(output) {
-            Ok(meta) if meta.is_file() && !meta.permissions().readonly() => true,
-            Ok(_) => return Err("Export destination is not a writable regular file".into()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error.to_string()),
-        };
+        let previous = PreviousExport::open(output).map_err(|error| error.to_string())?;
         let mut staged = temporary_export_output(output)?;
-        staged.replace_existing = replace_existing;
+        staged.previous = previous;
         Ok(Arc::new(staged))
     }
 
     pub(crate) fn publish(self: Arc<Self>, output: &std::path::Path) -> Result<(), String> {
         let staged =
             Arc::try_unwrap(self).map_err(|_| "Export output is still in use".to_string())?;
-        if staged.replace_existing {
+        if let Some(previous) = &staged.previous {
+            previous.verify(output).map_err(|error| error.to_string())?;
             staged.persist_replace(output)
         } else {
-            staged.persist_noclobber(output)
+            staged
+                .persist_noclobber(output)
+                .map_err(|error| error.to_string())
         }
-        .map_err(|error| error.to_string())
     }
 
     pub(crate) fn to_path_buf(&self) -> PathBuf {
@@ -1413,19 +1454,68 @@ impl TemporaryExportOutput {
         persist_without_replacing(self.path, output)
     }
 
-    pub(crate) fn persist_replace(
-        self,
-        output: &std::path::Path,
-    ) -> Result<(), tempfile::PathPersistError> {
+    #[cfg(not(windows))]
+    fn persist_replace(self, output: &std::path::Path) -> Result<(), String> {
         #[cfg(unix)]
-        if let Err(error) = self.restore_permissions(Some(output)) {
-            return Err(tempfile::PathPersistError {
-                error,
-                path: self.path,
-            });
-        }
-        self.path.persist(output)
+        self.restore_permissions(Some(output))
+            .map_err(|error| error.to_string())?;
+        self.path.persist(output).map_err(|error| error.to_string())
     }
+
+    #[cfg(windows)]
+    fn persist_replace(mut self, output: &std::path::Path) -> Result<(), String> {
+        drop(self.previous.take());
+        replace_windows_export(&self.path, output).map_err(|error| error.to_string())?;
+        self.path.disable_cleanup(true);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn replace_windows_export(
+    staged: &std::path::Path,
+    output: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, ReplaceFileW, SetFileAttributesW,
+    };
+
+    fn wide(path: &std::path::Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain([0]).collect()
+    }
+
+    let mut backup = tempfile::Builder::new()
+        .prefix(".cap-export-backup-")
+        .tempdir_in(staged.parent().unwrap_or_else(|| std::path::Path::new(".")))?;
+    let original = backup.path().join("original");
+    let staged = wide(staged);
+    // ReplaceFileW preserves the destination ACL and alternate streams. A backup
+    // keeps the original recoverable if Windows moves it and then fails the swap.
+    let replaced = unsafe {
+        SetFileAttributesW(staged.as_ptr(), FILE_ATTRIBUTE_NORMAL) != 0
+            && ReplaceFileW(
+                wide(output).as_ptr(),
+                staged.as_ptr(),
+                wide(&original).as_ptr(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+            ) != 0
+    };
+    if replaced {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if !matches!(original.try_exists(), Ok(false)) && std::fs::hard_link(&original, output).is_err()
+    {
+        backup.disable_cleanup(true);
+        return Err(std::io::Error::other(format!(
+            "{error}. The previous export was kept at {}",
+            original.display()
+        )));
+    }
+    Err(error)
 }
 
 #[cfg(unix)]
@@ -1514,7 +1604,7 @@ pub(crate) fn temporary_export_output(
     #[cfg(not(unix))]
     drop(file);
     Ok(TemporaryExportOutput {
-        replace_existing: false,
+        previous: None,
         path,
         #[cfg(unix)]
         file,
