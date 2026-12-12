@@ -497,6 +497,11 @@ jobs:
         run: |
           ./scripts/windows-release-signing.ps1 -Operation Stage -Target "${{ matrix.settings.target }}" -WorkspaceRoot "$env:GITHUB_WORKSPACE"
 
+      - name: Play and export two clips with the staged Windows editor
+        if: ${{ runner.os == 'Windows' && (inputs.sha == github.sha || hashFiles('scripts/verify/windows-desktop-export.py') != '') }}
+        timeout-minutes: 15
+        run: python -I -u scripts/verify/windows-desktop-export.py "target/${{ matrix.settings.target }}/release/windows-signing"
+
       - name: Upload unsigned Windows payload
         if: ${{ runner.os == 'Windows' }}
         id: upload_unsigned_windows_payload

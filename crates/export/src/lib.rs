@@ -340,7 +340,7 @@ impl ExporterBuilder {
             project_config,
             project_path: self.project_path,
             streaming_audio,
-            streaming_output,
+            staged_output: streaming_output.map(Arc::new),
             audio_cancellation,
             user_cancellation,
             sample_windows: None,
@@ -614,8 +614,6 @@ fn prepare_streaming_output(
     prepare_new_output(output).ok().flatten()
 }
 
-/// Stages a new export beside its destination so a failed or cancelled export
-/// never leaves a partial file there. Existing destinations are written in place.
 fn prepare_new_output(
     output: &std::path::Path,
 ) -> Result<Option<mp4::TemporaryExportOutput>, String> {
@@ -680,7 +678,7 @@ pub struct ExporterBase {
     output_path: PathBuf,
     reserved_encoder_path: Option<ReservedEncoderPath>,
     streaming_audio: Option<ExportAudioRenderer>,
-    streaming_output: Option<mp4::TemporaryExportOutput>,
+    staged_output: Option<Arc<mp4::TemporaryExportOutput>>,
     audio_cancellation: Option<ExportAudioCancellation>,
     user_cancellation: Option<Arc<AtomicBool>>,
     sample_windows: Option<cap_rendering::FrameWindows>,
@@ -700,8 +698,6 @@ impl ExporterBase {
         self.video_encoder_failure_at = Some(frames);
     }
 
-    /// Reopens what an MP4 export consumes (the staged output and the
-    /// streaming audio with its cancellation) so the export can start over.
     async fn reopen_streaming(
         &mut self,
         user_cancellation: Option<Arc<AtomicBool>>,
@@ -725,15 +721,6 @@ impl ExporterBase {
                 .finish(&self.segments)
                 .map_err(|error| error.to_string())?,
         );
-        // The first attempt staged its output, so the restart must too: if
-        // something created the destination meanwhile, writing in place
-        // would truncate it.
-        if self.reserved_encoder_path.is_none() {
-            self.streaming_output =
-                Some(prepare_streaming_output(&self.output_path, true).ok_or(
-                    "Could not stage the export output to restart on the software encoder",
-                )?);
-        }
         self.audio_cancellation = Some(control);
         Ok(())
     }

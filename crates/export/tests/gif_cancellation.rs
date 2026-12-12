@@ -104,3 +104,16 @@ async fn finished_gif_lands_at_the_destination() {
     assert!(!frames.is_empty());
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
 }
+
+#[tokio::test]
+#[ignore = "requires ffmpeg and a wgpu adapter"]
+async fn cancelled_gif_preserves_an_existing_destination() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("project.cap");
+    create_project(&project);
+    let output = directory.path().join("export.gif");
+    fs::write(&output, b"previous").unwrap();
+    assert!(export(&project, &output, |frame| frame < 2).await.is_err());
+    assert_eq!(fs::read(&output).unwrap(), b"previous");
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+}
