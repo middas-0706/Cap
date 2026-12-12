@@ -14420,10 +14420,17 @@ mod dx12_compiler_fallback_tests {
         }
         queue.submit([encoder.finish()]);
         let (tx, rx) = std::sync::mpsc::channel();
-        wgpu::util::DownloadBuffer::read_buffer(&device, &queue, &output.slice(..), move |result| {
-            tx.send(result.map(|bytes| bytes.to_vec())).unwrap();
-        });
-        device.poll(wgpu::PollType::Wait).expect("finish dispatches");
+        wgpu::util::DownloadBuffer::read_buffer(
+            &device,
+            &queue,
+            &output.slice(..),
+            move |result| {
+                tx.send(result.map(|bytes| bytes.to_vec())).unwrap();
+            },
+        );
+        device
+            .poll(wgpu::PollType::Wait)
+            .expect("finish dispatches");
         let actual = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("DXC readback callback")
