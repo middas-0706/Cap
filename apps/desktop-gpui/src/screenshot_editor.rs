@@ -263,15 +263,14 @@ pub enum ExportRequest {
     },
 }
 
-fn unaligned_capture_pixels(
+fn unstyled_capture_pixels(
     source: &DecodedFrame,
     config: &ProjectConfiguration,
     limit: u32,
 ) -> Option<crate::screenshot_export::RawFrame> {
     let width = source.width();
     let height = source.height();
-    if (width.is_multiple_of(4) && height.is_multiple_of(2))
-        || width == 0
+    if width == 0
         || height == 0
         || width.max(height) > limit
         || source.format() != cap_rendering::PixelFormat::Rgba
@@ -286,8 +285,8 @@ fn unaligned_capture_pixels(
     {
         return None;
     }
-    // Centring an odd capture on the video renderer's aligned canvas samples
-    // between pixels. The still source already contains any applied canvas edits.
+    // Canvas edits are already in the source. Even aligned stills lose low-alpha
+    // colors in an 8-bit premultiplied round trip through the renderer.
     Some(crate::screenshot_export::RawFrame {
         rgba: source.data().to_vec(),
         width,
@@ -377,7 +376,7 @@ pub async fn run_still_renderer(
                 let Some(ExportRequest::Render { config, reply }) = request else {
                     break;
                 };
-                if let Some(raw) = unaligned_capture_pixels(
+                if let Some(raw) = unstyled_capture_pixels(
                     &decoded,
                     &config,
                     constants.device.limits().max_texture_dimension_2d,
@@ -457,10 +456,35 @@ async fn render_still(
         &zoom_timeline,
     );
 
-    frame_renderer
+    let mut frame = frame_renderer
         .render_immediate(segment_frames, uniforms, &cursor_events, true, layers)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    restore_still_alpha(&mut frame, &config.background.source);
+    Ok(frame)
+}
+
+fn restore_still_alpha(frame: &mut RenderedFrame, source: &BackgroundSource) {
+    // The display blends into premultiplied color or clear targets. Real image
+    // backgrounds are copied as straight RGBA and cannot use this conversion.
+    let premultiplied = match source {
+        BackgroundSource::Color { alpha, .. } => *alpha < 255,
+        BackgroundSource::Image { path } | BackgroundSource::Wallpaper { path } => {
+            path.as_deref().is_none_or(str::is_empty)
+        }
+        BackgroundSource::Gradient { .. } | BackgroundSource::AnimatedGradient { .. } => false,
+    };
+    let stride = frame.padded_bytes_per_row as usize;
+    let row_bytes = frame.width as usize * 4;
+    if !premultiplied || row_bytes == 0 || stride < row_bytes {
+        return;
+    }
+    for row in Arc::make_mut(&mut frame.data)
+        .chunks_exact_mut(stride)
+        .take(frame.height as usize)
+    {
+        cap_gpui_kernels::screenshot::demultiply(&mut row[..row_bytes]);
+    }
 }
 
 /// The export render -- `render_screenshot_png`'s upscale + unpad
@@ -5233,25 +5257,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plain_aligned_capture_keeps_low_alpha_colors_without_bypassing_styles() {
+        let pixels = [17, 30, 77, 1, 201, 91, 13, 37].repeat(4);
+        let source = DecodedFrame::new(pixels.clone(), 4, 2);
+        let plain = crate::screenshot_output::capture_config();
+        let raw = unstyled_capture_pixels(&source, &plain, 8192).unwrap();
+        assert_eq!(raw.rgba, pixels);
+        assert!(unstyled_capture_pixels(&source, &plain, 3).is_none());
+
+        let mut graded = plain.clone();
+        graded.color_correction.screen.exposure = 0.5;
+        let mut cropped = plain.clone();
+        cropped.background.crop = Some(cap_project::Crop {
+            position: cap_project::XY::new(1, 0),
+            size: cap_project::XY::new(2, 2),
+        });
+        let mut resized = plain.clone();
+        resized.aspect_ratio = Some(cap_project::AspectRatio::Square);
+        let mut painted = plain;
+        painted.background.source = BackgroundSource::Color {
+            value: [12, 45, 67],
+            alpha: 255,
+        };
+        for config in [graded, cropped, resized, painted] {
+            assert!(unstyled_capture_pixels(&source, &config, 8192).is_none());
+        }
+    }
+
+    #[test]
+    fn still_readback_restores_straight_alpha_and_leaves_row_padding_alone() {
+        let bytes = vec![37, 37, 0, 37, 8, 3, 2, 9, 64, 16, 32, 128, 1, 2, 3, 4];
+        let mut frame = RenderedFrame {
+            data: Arc::new(bytes.clone()),
+            width: 1,
+            height: 2,
+            padded_bytes_per_row: 8,
+            frame_number: 0,
+            target_time_ns: 0,
+        };
+        restore_still_alpha(
+            &mut frame,
+            &BackgroundSource::Image {
+                path: Some("background.png".into()),
+            },
+        );
+        assert_eq!(*frame.data, bytes);
+        restore_still_alpha(
+            &mut frame,
+            &crate::screenshot_output::capture_config().background.source,
+        );
+        assert_eq!(
+            frame.data.as_slice(),
+            [255, 255, 0, 37, 8, 3, 2, 9, 128, 32, 64, 128, 1, 2, 3, 4]
+        );
+    }
+
+    #[test]
     fn plain_odd_capture_keeps_exact_pixels_without_bypassing_edits() {
         let pixels: Vec<u8> = (0..60).collect();
         let source = DecodedFrame::new(pixels.clone(), 5, 3);
         let plain = crate::screenshot_output::capture_config();
-        let raw = unaligned_capture_pixels(&source, &plain, 8192).unwrap();
+        let raw = unstyled_capture_pixels(&source, &plain, 8192).unwrap();
         let out = crate::screenshot_export::composite(&raw, &plain);
         assert_eq!((out.width, out.height), (5, 3));
         assert_eq!(out.rgba, pixels);
-        assert!(unaligned_capture_pixels(&source, &plain, 4).is_none());
+        assert!(unstyled_capture_pixels(&source, &plain, 4).is_none());
 
         let mut styled = plain.clone();
         styled.background.padding = 4.;
-        assert!(unaligned_capture_pixels(&source, &styled, 8192).is_none());
+        assert!(unstyled_capture_pixels(&source, &styled, 8192).is_none());
         let mut redacted = plain;
         let mut mask = arrow("redaction", 4.);
         mask.annotation_type = cap_project::AnnotationType::Mask;
         mask.mask_type = Some(cap_project::MaskType::Pixelate);
         redacted.annotations.push(mask);
-        assert!(unaligned_capture_pixels(&source, &redacted, 8192).is_none());
+        assert!(unstyled_capture_pixels(&source, &redacted, 8192).is_none());
     }
 
     /// A padded canvas whose export wanted 36104 x 28880 (past the 8192 px
